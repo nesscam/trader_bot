@@ -9,9 +9,15 @@ import sys
 from datetime import datetime, timedelta
 from tkinter import *
 
+import pandas as pd
 import requests
 from selenium.common.exceptions import ElementNotInteractableException, NoSuchElementException
 from selenium.webdriver.common.by import By
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import train_test_split
+from stock_indicators import indicators
+from stock_indicators.indicators.common.quote import Quote
 import undetected_chromedriver as uc
 
 ops = {
@@ -478,6 +484,103 @@ async def get_price_action(candles, action):
     return None
 
 
+def get_quotes(candles):
+    quotes = []
+    for candle in candles:
+        open = candle[1]
+        close = candle[2]
+        high = candle[3]
+        low = candle[4]
+
+        try:
+            quotes.append(Quote(
+                date=datetime.fromtimestamp(candle[0]),
+                open=open,
+                high=high,
+                low=low,
+                close=close,
+                volume=None))
+        except ValueError:  # on Windows and non-en_US locale
+            quotes.append(Quote(
+                date=datetime.fromtimestamp(candle[0]),
+                open=str(open).replace('.', ','),
+                high=str(high).replace('.', ','),
+                low=str(low).replace('.', ','),
+                close=str(close).replace('.', ','),
+                volume=None))
+
+    return quotes
+
+
+def get_value(quote, param='close'):
+    # normally, quotes[-1].close works on MacOs, Linux and Windows with 'en_US' locale
+    # this method is for Windows with other locales
+
+    try:
+        value = getattr(quote, param)
+    except Exception as e:
+        try:
+            value = float(str(getattr(quote, param.capitalize())).replace(',', '.'))
+        except Exception as e:
+            return None
+    return value
+
+
+def get_data_ml(quotes, only_last_row=False):
+    emalong = indicators.get_ema(quotes, lookback_periods=8)
+    emashort = indicators.get_ema(quotes, lookback_periods=3)
+    awesome_oscillator = indicators.get_awesome(quotes)
+    psar = indicators.get_parabolic_sar(quotes)
+    cci = indicators.get_cci(quotes)
+    macd = indicators.get_macd(quotes)
+
+    data = []
+    for i in range(40, len(quotes), 1):
+        try:
+            row = []
+            if only_last_row:
+                i = -1
+            row.append(1 if emashort[i-1].ema > emalong[i-1].ema and emashort[i].ema < emalong[i].ema and get_value(
+                quotes[i]) < get_value(quotes[i-1]) < get_value(quotes[i-2]) else 0)
+            row.append(1 if awesome_oscillator[i].oscillator >= 0 else 0)
+            row.append(1 if psar[i].is_reversal else 0)
+            row.append(1 if cci[i].cci <= 0 else 0)
+            row.append(1 if macd[i].macd >= macd[i].signal else 0)
+            if only_last_row:
+                return [row]
+            row.append(1 if get_value(quotes[i + 1]) <= get_value(quotes[i]) else 0)  # profit
+            data.append(row)
+        except Exception as e:
+            log(f"Error en get_data_ml: {e}")
+    return data
+
+
+async def ml_strategy(candles):
+    quotes = get_quotes(candles)
+    header = ['emalong', 'awesome_oscillator', 'psar', 'cci', 'macd', 'profit']
+    data = get_data_ml(quotes[-200:])
+    df = pd.DataFrame(data, columns=header)
+    X = df.iloc[:, :len(header) - 1]
+    y = df['profit']
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    model = RandomForestClassifier(n_estimators=400)
+    model.fit(X_train, y_train)
+    y_pred = model.predict(X_test)
+    model_accuracy = accuracy_score(y_test, y_pred)
+    last = pd.DataFrame(get_data_ml(quotes, only_last_row=True), columns=header[:-1])
+    probe = model.predict_proba(last)
+    log('Model accuracy:', round(model_accuracy, 2),
+          'CALL probability:', round(probe[0][0], 2),
+          'PUT probability:', round(probe[0][1], 2))
+
+    if probe[0][1] > 0.60:
+        return 'put'
+    elif probe[0][0] > 0.60:
+        return 'call'
+    return None
+
+
 async def set_amount_icon(driver):
     amount_style = driver.find_element(By.CSS_SELECTOR, value='#put-call-buttons-chart-1 > div > div.blocks-wrap > div.block.block--bet-amount > div.block__control.control > div.control-buttons__wrapper > div > a')
     try:
@@ -637,6 +740,9 @@ async def check_deposit(driver):
 
 
 async def check_strategies(candles, sstrategy=None):
+    if SETTINGS.get('STRATEGY') == 2:
+        return await ml_strategy(candles)
+
     action = await moving_averages_cross(candles, sstrategy=sstrategy)
     if not action:
         return
@@ -798,6 +904,15 @@ def tkinter_run():
         for el in [ent_rsi_period, lbl_rsi_period, lbl_rsi_call, lbl_rsi_put, rsi_upper_drop, ent_rsi_upper]:
             el.config(state='normal' if chk_rsi_var.get() else 'disabled')
 
+    def enable_strategy():
+        if radio_var.get() == 1:
+            for el in [fast_ma_drop, ent_fast_ma, slow_ma_drop, ent_slow_ma, chk_rsi]:
+                el.config(state='normal')
+            enable_rsi()
+        elif radio_var.get() == 2:
+            for el in [fast_ma_drop, ent_fast_ma, slow_ma_drop, ent_slow_ma, chk_rsi, ent_rsi_period, lbl_rsi_period, lbl_rsi_call, lbl_rsi_put, rsi_upper_drop, ent_rsi_upper]:
+                el.config(state='disabled')
+
     def enable_take_profit():
         ent_take_profit.config(state='normal' if chk_take_prof.get() else 'disabled')
 
@@ -817,10 +932,12 @@ def tkinter_run():
             pass
 
     radio_var = IntVar()
-    radio_var.set(1)
+    radio_var.set(SETTINGS.get('STRATEGY', 1))
     Label(window, text='Strategies').grid(column=0, row=0)  # TODO: add hover info
-    Radiobutton(window, text='Moving Averages Crossing', variable=radio_var, value=1, justify='left', anchor='w').grid(
-        column=0, row=3, sticky=W)  # after adding another strategy, add selected strategy to settings
+    Radiobutton(window, text='Moving Averages Crossing', variable=radio_var, value=1, justify='left', anchor='w', command=enable_strategy).grid(
+        column=0, row=2, sticky=W)
+    Radiobutton(window, text='Machine Learning', variable=radio_var, value=2, justify='left', anchor='w', command=enable_strategy).grid(
+        column=0, row=3, sticky=W)
 
     lbl_fast_ma = Label(window, text='Fast', justify='left')
     lbl_fast_ma.grid(column=0, row=4, sticky=W)
@@ -1024,6 +1141,7 @@ def tkinter_run():
             STOP_LOSS=stop_loss_val.get() if chk_stop_lo.get() else SETTINGS.get('STOP_LOSS', 50),
             USE_SERVER_STRATEGIES=True if chk_serv.get() else False,
             BEGINNING_CANDLE_ORDER=True if chk_begin.get() else False,
+            STRATEGY=radio_var.get(),
         )
         window.destroy()
         return
@@ -1038,6 +1156,7 @@ def tkinter_run():
     btn = Button(window, text="C'mon bot, make me rich", command=run)
     btn.grid(column=0, row=20)
 
+    enable_strategy()
     window.protocol("WM_DELETE_WINDOW", on_close)
     window.mainloop()
 
